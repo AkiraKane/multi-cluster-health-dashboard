@@ -1,0 +1,10 @@
+services:
+  dashboard:
+    build: .
+    container_name: cluster-health-dashboard
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    volumes:
+      - ~/.kube:/root/.kube:ro
+    network_mode: host
+    command: ["--all-contexts", "--ai-analysis"]
