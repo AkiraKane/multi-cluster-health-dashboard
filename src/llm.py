@@ -178,6 +178,75 @@ class LLMClient:
 
         return self.generate(prompt, system)
 
+    def diagnose_drift(
+        self, findings: list[dict[str, Any]], cluster_state: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Use LLM to diagnose drift findings and recommend remediation.
+
+        Args:
+            findings: List of DriftFinding dictionaries.
+            cluster_state: Current cluster state snapshot.
+
+        Returns:
+            Dictionary with keys: root_cause, summary, auto_remediable,
+            recommended_actions, risk_assessment.
+        """
+        system = (
+            "You are a Kubernetes SRE expert diagnosing cluster drift. "
+            "Given drift findings and cluster state, determine the root cause "
+            "and recommend corrective actions. You MUST respond with valid JSON "
+            "containing these keys: root_cause (str), summary (str), "
+            "auto_remediable (bool), recommended_actions (list of objects with "
+            "command, description, risk_level), risk_assessment (str)."
+        )
+
+        prompt = (
+            "Diagnose the following drift findings and provide remediation.\n\n"
+            f"Drift Findings:\n{json.dumps(findings, indent=2)}\n\n"
+            f"Cluster State:\n{json.dumps(cluster_state, indent=2)}\n\n"
+            "Respond with JSON only:\n"
+            "{\n"
+            '  "root_cause": "...",\n'
+            '  "summary": "...",\n'
+            '  "auto_remediable": true/false,\n'
+            '  "recommended_actions": [\n'
+            '    {"command": "kubectl ...", "description": "...", "risk_level": "low|medium|high"}\n'
+            "  ],\n"
+            '  "risk_assessment": "..."\n'
+            "}"
+        )
+
+        response = self.generate(prompt, system)
+
+        # Attempt to parse JSON from the response
+        try:
+            # Handle markdown code fences wrapping JSON
+            text = response.strip()
+            if text.startswith("```"):
+                lines = text.split("\n")
+                # Remove first and last fence lines
+                json_lines = []
+                inside = False
+                for line in lines:
+                    if line.strip().startswith("```") and not inside:
+                        inside = True
+                        continue
+                    elif line.strip() == "```" and inside:
+                        break
+                    elif inside:
+                        json_lines.append(line)
+                text = "\n".join(json_lines)
+            return json.loads(text)
+        except json.JSONDecodeError:
+            # Return a structured fallback when LLM doesn't return valid JSON
+            return {
+                "root_cause": "Unable to parse LLM response",
+                "summary": response[:500],
+                "auto_remediable": False,
+                "recommended_actions": [],
+                "risk_assessment": "unknown",
+            }
+
     def is_ollama_available(self) -> bool:
         """Check if Ollama is reachable.
 

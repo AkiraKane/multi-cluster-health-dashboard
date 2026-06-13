@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from typing import Optional
 
@@ -16,6 +17,64 @@ from src.cluster_monitor import (
 from src.llm import LLMClient, LLMError
 
 
+def _add_agent_subcommand(subparsers: argparse._SubParsersAction) -> None:
+    """Add the 'agent' subcommand to the argument parser."""
+    agent_parser = subparsers.add_parser(
+        "agent",
+        help="Run the autonomous drift detection agent.",
+        description="Continuously monitor clusters, detect drift, diagnose with LLM, and optionally remediate.",
+    )
+    agent_parser.add_argument(
+        "--clusters",
+        required=True,
+        help="Comma-separated list of kubectl contexts to monitor.",
+    )
+    agent_parser.add_argument(
+        "--interval",
+        type=int,
+        default=30,
+        help="Polling interval in seconds (default: 30).",
+    )
+    agent_parser.add_argument(
+        "--auto-fix",
+        action="store_true",
+        help="Automatically execute remediation actions.",
+    )
+    agent_parser.add_argument(
+        "--threshold",
+        type=float,
+        default=10.0,
+        help="Drift detection percentage threshold (default: 10).",
+    )
+    agent_parser.add_argument(
+        "--model",
+        default="llama3",
+        help="LLM model to use (default: llama3).",
+    )
+    agent_parser.add_argument(
+        "--ollama-url",
+        default="http://localhost:11434",
+        help="Ollama server URL (default: http://localhost:11434).",
+    )
+    agent_parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=0,
+        help="Stop after N iterations (default: 0 = unlimited).",
+    )
+    agent_parser.add_argument(
+        "--restart-threshold",
+        type=int,
+        default=5,
+        help="Pod restart count threshold for anomaly detection (default: 5).",
+    )
+    agent_parser.add_argument(
+        "--json-output",
+        action="store_true",
+        help="Output results as JSON.",
+    )
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -26,6 +85,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "  python -m src.main --contexts kind-cluster1 kind-cluster2\n"
             "  python -m src.main --all-contexts --ai-analysis\n"
             "  python -m src.main --contexts kind-prod --json-output\n"
+            "  python -m src.main agent --clusters kind-1,kind-2 --interval 30 --auto-fix\n"
         ),
     )
     parser.add_argument(
@@ -64,6 +124,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="http://localhost:11434",
         help="Ollama server URL (default: http://localhost:11434).",
     )
+
+    subparsers = parser.add_subparsers(dest="command")
+    _add_agent_subcommand(subparsers)
+
     return parser.parse_args(argv)
 
 
@@ -207,6 +271,78 @@ def run_dashboard(
     return result
 
 
+def run_agent(
+    clusters: list[str],
+    interval: int = 30,
+    auto_fix: bool = False,
+    threshold: float = 10.0,
+    model: str = "llama3",
+    ollama_url: str = "http://localhost:11434",
+    max_iterations: int = 0,
+    restart_threshold: int = 5,
+    json_output: bool = False,
+) -> dict:
+    """Run the autonomous drift detection agent.
+
+    Args:
+        clusters: List of kubectl context names.
+        interval: Polling interval in seconds.
+        auto_fix: Whether to auto-remediate.
+        threshold: Drift detection percentage threshold.
+        model: LLM model name.
+        ollama_url: Ollama server URL.
+        max_iterations: Stop after N iterations (0 = unlimited).
+        restart_threshold: Pod restart anomaly threshold.
+        json_output: Whether to output JSON.
+
+    Returns:
+        Final health report dictionary.
+    """
+    from src.agent import DriftDetectionAgent
+
+    llm = LLMClient(ollama_url=ollama_url, model=model)
+
+    agent = DriftDetectionAgent(
+        clusters=clusters,
+        llm=llm,
+        interval=interval,
+        auto_fix=auto_fix,
+        threshold=threshold,
+        restart_threshold=restart_threshold,
+        max_iterations=max_iterations,
+    )
+
+    print(f"Starting drift detection agent for: {', '.join(clusters)}")
+    print(f"  Interval: {interval}s | Auto-fix: {auto_fix} | Threshold: {threshold}%")
+
+    report = agent.run()
+
+    if json_output:
+        print(json.dumps(report, indent=2))
+    else:
+        findings = report.get("drift_findings", [])
+        actions = report.get("actions_taken", [])
+        summary = report.get("summary", {})
+        print(f"\n{'=' * 60}")
+        print(" AGENT REPORT")
+        print(f"{'=' * 60}")
+        print(f" Total findings: {summary.get('total_findings', 0)}")
+        print(f" Actions succeeded: {summary.get('actions_succeeded', 0)}")
+        print(f" Actions failed: {summary.get('actions_failed', 0)}")
+        if findings:
+            print(f"\n Drift Findings:")
+            for f in findings:
+                print(f"   [{f['severity'].upper()}] {f['cluster']}: "
+                      f"{f['resource']} expected={f['expected']} actual={f['actual']}")
+        if actions:
+            print(f"\n Actions Taken:")
+            for a in actions:
+                status = "OK" if a.get("succeeded") else "FAIL"
+                print(f"   [{status}] {a['cluster']}: {a['description']}")
+
+    return report
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """Main entry point.
 
@@ -218,7 +354,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     """
     args = parse_args(argv)
 
-    # Determine which contexts to monitor
+    # Dispatch subcommand
+    if args.command == "agent":
+        clusters = [c.strip() for c in args.clusters.split(",")]
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        )
+        report = run_agent(
+            clusters=clusters,
+            interval=args.interval,
+            auto_fix=args.auto_fix,
+            threshold=args.threshold,
+            model=args.model,
+            ollama_url=args.ollama_url,
+            max_iterations=args.max_iterations,
+            restart_threshold=args.restart_threshold,
+            json_output=args.json_output,
+        )
+        return 1 if report.get("summary", {}).get("actions_failed", 0) > 0 else 0
+
+    # Determine which contexts to monitor (default dashboard mode)
     contexts: list[str] = []
     if args.all_contexts:
         contexts = get_cluster_contexts()

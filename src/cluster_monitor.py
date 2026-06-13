@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class HealthStatus(Enum):
@@ -18,6 +21,46 @@ class HealthStatus(Enum):
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
     UNKNOWN = "unknown"
+
+
+@dataclass
+class DriftFinding:
+    """A single drift finding comparing current state against a baseline."""
+
+    cluster: str
+    resource: str
+    expected: str
+    actual: str
+    severity: str  # "info", "warning", "critical"
+    category: str  # "node_count", "version", "pod_status", "namespace", "resource"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cluster": self.cluster,
+            "resource": self.resource,
+            "expected": self.expected,
+            "actual": self.actual,
+            "severity": self.severity,
+            "category": self.category,
+        }
+
+
+@dataclass
+class RemediationAction:
+    """A corrective action to resolve detected drift."""
+
+    command: str
+    description: str
+    risk_level: str  # "low", "medium", "high"
+    cluster: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "command": self.command,
+            "description": self.description,
+            "risk_level": self.risk_level,
+            "cluster": self.cluster,
+        }
 
 
 @dataclass
@@ -399,11 +442,20 @@ def monitor_cluster(
     )
 
 
-def compare_clusters(health_snapshots: list[ClusterHealth]) -> dict[str, Any]:
+def compare_clusters(
+    health_snapshots: list[ClusterHealth],
+    node_threshold_pct: float = 10.0,
+    version_minor_diff_threshold: int = 1,
+) -> dict[str, Any]:
     """Compare health across multiple clusters to detect drift.
+
+    Uses percentage-based thresholds for node counts and version minor
+    difference thresholds instead of exact match.
 
     Args:
         health_snapshots: List of ClusterHealth from different clusters.
+        node_threshold_pct: Percentage difference in node count to flag as drift.
+        version_minor_diff_threshold: Max allowed kubelet minor version gap.
 
     Returns:
         Dictionary containing drift analysis.
@@ -411,10 +463,15 @@ def compare_clusters(health_snapshots: list[ClusterHealth]) -> dict[str, Any]:
     if len(health_snapshots) < 2:
         return {"error": "Need at least 2 clusters to compare", "drift_detected": False}
 
-    # Compare node counts
+    # Compare node counts with percentage threshold
     node_counts = {h.cluster_name: h.total_nodes for h in health_snapshots}
     max_nodes = max(node_counts.values())
     min_nodes = min(node_counts.values())
+
+    node_count_drift = False
+    if max_nodes > 0:
+        pct_diff = ((max_nodes - min_nodes) / max_nodes) * 100
+        node_count_drift = pct_diff > node_threshold_pct
 
     # Compare namespace sets
     namespace_sets = {h.cluster_name: set(h.namespaces) for h in health_snapshots}
@@ -428,7 +485,7 @@ def compare_clusters(health_snapshots: list[ClusterHealth]) -> dict[str, Any]:
         if missing:
             missing_namespaces[cluster_name] = sorted(missing)
 
-    # Compare kubelet versions
+    # Compare kubelet versions with minor-version difference threshold
     version_map: dict[str, set[str]] = {}
     for h in health_snapshots:
         for node in h.nodes:
@@ -439,12 +496,26 @@ def compare_clusters(health_snapshots: list[ClusterHealth]) -> dict[str, Any]:
     for versions in version_map.values():
         unique_versions |= versions
 
+    # Extract minor versions and check if the gap exceeds threshold
+    version_drift = False
+    if len(unique_versions) > 1:
+        minor_versions: set[int] = set()
+        for v in unique_versions:
+            parts = v.lstrip("v").split(".")
+            if len(parts) >= 2:
+                try:
+                    minor_versions.add(int(parts[1]))
+                except ValueError:
+                    pass
+        if minor_versions and (max(minor_versions) - min(minor_versions)) > version_minor_diff_threshold:
+            version_drift = True
+
     # Detect status drift
     statuses = {h.cluster_name: h.status.value for h in health_snapshots}
     drift_detected = (
         len(set(statuses.values())) > 1
-        or max_nodes - min_nodes > 0
-        or len(unique_versions) > 1
+        or node_count_drift
+        or version_drift
         or bool(missing_namespaces)
     )
 
@@ -453,8 +524,167 @@ def compare_clusters(health_snapshots: list[ClusterHealth]) -> dict[str, Any]:
         "cluster_statuses": statuses,
         "node_counts": node_counts,
         "node_count_variance": max_nodes - min_nodes,
+        "node_count_drift": node_count_drift,
+        "node_count_pct_diff": round(((max_nodes - min_nodes) / max_nodes) * 100, 1) if max_nodes > 0 else 0.0,
         "kubelet_versions": {k: sorted(v) for k, v in version_map.items()},
+        "version_drift": version_drift,
         "missing_namespaces": missing_namespaces,
         "all_namespaces": sorted(all_namespaces),
         "clusters_compared": len(health_snapshots),
     }
+
+
+def detect_drift(
+    current_states: list[ClusterHealth],
+    baseline: list[ClusterHealth],
+    threshold_pct: float = 10.0,
+) -> list[DriftFinding]:
+    """Compare current cluster states against a baseline to find drift.
+
+    Uses percentage-based thresholds rather than exact match.
+
+    Args:
+        current_states: Current ClusterHealth snapshots.
+        baseline: Baseline ClusterHealth snapshots to compare against.
+        threshold_pct: Percentage threshold for numeric differences.
+
+    Returns:
+        List of DriftFinding items describing detected drift.
+    """
+    findings: list[DriftFinding] = []
+    baseline_map = {b.cluster_name: b for b in baseline}
+
+    for current in current_states:
+        b = baseline_map.get(current.cluster_name)
+        if b is None:
+            findings.append(DriftFinding(
+                cluster=current.cluster_name,
+                resource="cluster",
+                expected="present",
+                actual="new_cluster",
+                severity="info",
+                category="cluster",
+            ))
+            continue
+
+        # Node count drift (percentage-based)
+        if b.total_nodes > 0:
+            pct_diff = abs(current.total_nodes - b.total_nodes) / b.total_nodes * 100
+            if pct_diff > threshold_pct:
+                findings.append(DriftFinding(
+                    cluster=current.cluster_name,
+                    resource="nodes",
+                    expected=str(b.total_nodes),
+                    actual=str(current.total_nodes),
+                    severity="warning" if pct_diff < 50 else "critical",
+                    category="node_count",
+                ))
+
+        # Kubelet version drift (minor version difference > 1)
+        baseline_minors = set()
+        for n in b.nodes:
+            parts = n.kubelet_version.lstrip("v").split(".")
+            if len(parts) >= 2:
+                try:
+                    baseline_minors.add(int(parts[1]))
+                except ValueError:
+                    pass
+        current_minors = set()
+        for n in current.nodes:
+            parts = n.kubelet_version.lstrip("v").split(".")
+            if len(parts) >= 2:
+                try:
+                    current_minors.add(int(parts[1]))
+                except ValueError:
+                    pass
+
+        if baseline_minors and current_minors:
+            if max(current_minors) - min(baseline_minors) > 1 or max(baseline_minors) - min(current_minors) > 1:
+                findings.append(DriftFinding(
+                    cluster=current.cluster_name,
+                    resource="kubelet_version",
+                    expected=",".join(f"v1.{m}.x" for m in sorted(baseline_minors)),
+                    actual=",".join(f"v1.{m}.x" for m in sorted(current_minors)),
+                    severity="warning",
+                    category="version",
+                ))
+
+        # Pod failure drift
+        baseline_failed = b.failed_pods
+        if current.failed_pods > baseline_failed:
+            findings.append(DriftFinding(
+                cluster=current.cluster_name,
+                resource="pods",
+                expected=f"{baseline_failed} failed",
+                actual=f"{current.failed_pods} failed",
+                severity="critical" if current.failed_pods > 5 else "warning",
+                category="pod_status",
+            ))
+
+        # Namespace drift
+        baseline_ns = set(b.namespaces)
+        current_ns = set(current.namespaces)
+        missing = baseline_ns - current_ns
+        if missing:
+            findings.append(DriftFinding(
+                cluster=current.cluster_name,
+                resource="namespaces",
+                expected=",".join(sorted(baseline_ns)),
+                actual=",".join(sorted(current_ns)),
+                severity="warning",
+                category="namespace",
+            ))
+
+        # Ready node ratio drift
+        if b.total_nodes > 0 and current.total_nodes > 0:
+            baseline_ratio = b.ready_nodes / b.total_nodes
+            current_ratio = current.ready_nodes / current.total_nodes
+            ratio_diff = abs(current_ratio - baseline_ratio) * 100
+            if ratio_diff > threshold_pct:
+                findings.append(DriftFinding(
+                    cluster=current.cluster_name,
+                    resource="ready_nodes",
+                    expected=f"{baseline_ratio:.0%}",
+                    actual=f"{current_ratio:.0%}",
+                    severity="critical" if current_ratio < 0.5 else "warning",
+                    category="resource",
+                ))
+
+    return findings
+
+
+def execute_remediation(action: RemediationAction, dry_run: bool = False) -> bool:
+    """Execute a remediation action by running the kubectl command.
+
+    Args:
+        action: RemediationAction to execute.
+        dry_run: If True, log the command but do not execute.
+
+    Returns:
+        True if the command succeeded, False otherwise.
+    """
+    logger.info(
+        "Remediation [%s] on cluster %s: %s",
+        action.risk_level, action.cluster, action.description,
+    )
+    logger.info("Command: %s", action.command)
+
+    if dry_run:
+        logger.info("Dry run — skipping execution")
+        return True
+
+    try:
+        result = subprocess.run(
+            action.command.split(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            logger.error("Remediation failed: %s", result.stderr)
+            return False
+        logger.info("Remediation succeeded: %s", result.stdout[:200])
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        logger.error("Remediation error: %s", exc)
+        return False

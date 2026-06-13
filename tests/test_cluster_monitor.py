@@ -363,9 +363,17 @@ class TestCompareClusters:
 
     def test_drift_different_versions(self) -> None:
         h1 = make_health("c1", "ctx1", nodes=[make_node("n1", kubelet_version="v1.28.0")])
-        h2 = make_health("c2", "ctx2", nodes=[make_node("n1", kubelet_version="v1.29.0")])
+        h2 = make_health("c2", "ctx2", nodes=[make_node("n1", kubelet_version="v1.30.0")])
         result = compare_clusters([h1, h2])
         assert result["drift_detected"] is True
+        assert result["version_drift"] is True
+
+    def test_no_version_drift_within_threshold(self) -> None:
+        """Minor version diff of 1 should not trigger version drift."""
+        h1 = make_health("c1", "ctx1", nodes=[make_node("n1", kubelet_version="v1.28.0")])
+        h2 = make_health("c2", "ctx2", nodes=[make_node("n1", kubelet_version="v1.29.0")])
+        result = compare_clusters([h1, h2])
+        assert result["version_drift"] is False
 
     def test_drift_missing_namespaces(self) -> None:
         h1 = make_health("c1", "ctx1")
